@@ -1,0 +1,197 @@
+# Application CI/CD pipeline
+# Flow: Build & unit test -> SAST (Bandit) -> lint (Ruff) -> build image ->
+#       Trivy container scan (fails build on HIGH/CRITICAL) -> push to ACR ->
+#       atomic Helm deploy to dev (auto) -> sit (auto) -> prod (manual approval)
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - app/*
+      - helm/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  imageRepo: 'demandportal-api'
+  frontendImageRepo: 'demandportal-web'
+  helmChartPath: 'helm/demandportal'
+  helmRelease: 'demandportal'
+  k8sNamespace: 'demandportal'
+
+stages:
+  # ---------------- CI: build, test, scan (single sequential job) ----------------
+  - stage: CI
+    displayName: 'Build, Test, Scan'
+    jobs:
+      - job: CISequence
+        displayName: 'Backend tests → frontend tests → build → scan → push'
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '3.12'
+
+          - script: |
+              cd app/backend
+              pip install -r requirements.txt
+              pip install -r requirements-dev.txt
+            displayName: 'Install backend dependencies'
+
+          - script: |
+              cd app/backend
+              ruff check main.py
+            displayName: 'Lint (Ruff)'
+
+          - script: |
+              cd app/backend
+              bandit -r main.py -f json -o bandit-report.json || true
+              bandit -r main.py
+            displayName: 'SAST (Bandit) — fails build on findings'
+
+          - script: |
+              cd app/backend
+              PYTHONPATH=. pytest tests/ --junitxml=test-results.xml --cov=. --cov-report=xml
+            displayName: 'Unit tests + coverage'
+
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFiles: 'app/backend/test-results.xml'
+              testRunTitle: 'Backend unit tests'
+
+          - task: PublishCodeCoverageResults@2
+            inputs:
+              summaryFileLocation: 'app/backend/coverage.xml'
+
+          - task: NodeTool@0
+            inputs:
+              versionSpec: '20.x'
+
+          - script: |
+              cd app/frontend
+              npm install
+            displayName: 'Install frontend dependencies'
+
+          - script: |
+              cd app/frontend
+              npm run lint
+            displayName: 'Lint (ESLint)'
+
+          - script: |
+              cd app/frontend
+              npm test
+            displayName: 'Unit tests (Vitest)'
+
+          - script: |
+              cd app/frontend
+              npm run build
+            displayName: 'Production build check'
+
+          - task: AzureCLI@2
+            displayName: 'ACR login via Workload Identity'
+            inputs:
+              azureSubscription: 'sc-demandportal-dev-workload-identity'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+                az acr login --name acrdemandportaldev
+
+          - script: |
+              set -e
+              docker build -t acrdemandportaldev.azurecr.io/$(imageRepo):$(Build.SourceVersion) app/backend
+              docker build -t acrdemandportaldev.azurecr.io/$(frontendImageRepo):$(Build.SourceVersion) app/frontend
+            displayName: 'Build backend + frontend images tagged with commit SHA'
+
+          - script: |
+              set -e
+              curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+              trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+                acrdemandportaldev.azurecr.io/$(imageRepo):$(Build.SourceVersion)
+              trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed \
+                acrdemandportaldev.azurecr.io/$(frontendImageRepo):$(Build.SourceVersion)
+            displayName: 'Trivy container scan (both images) — fail on HIGH/CRITICAL CVEs'
+
+          - task: AzureCLI@2
+            displayName: 'Push images to ACR'
+            inputs:
+              azureSubscription: 'sc-demandportal-dev-workload-identity'
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -e
+                docker push acrdemandportaldev.azurecr.io/$(imageRepo):$(Build.SourceVersion)
+                docker push acrdemandportaldev.azurecr.io/$(frontendImageRepo):$(Build.SourceVersion)
+
+          - script: |
+              set -e
+              HELM_VERSION="3.14.4"
+              curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+              tar -xzf /tmp/helm.tar.gz -C /tmp
+              sudo mv /tmp/linux-amd64/helm /usr/local/bin/helm
+              helm lint $(helmChartPath) -f $(helmChartPath)/values-dev.yaml
+            displayName: 'Helm lint'
+
+  # ---------------- DEV deploy ----------------
+  - stage: DeployDev
+    displayName: 'Deploy to Dev'
+    dependsOn: CI
+    condition: succeeded()
+    jobs:
+      - deployment: Helm
+        environment: 'demandportal-dev'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/helm-deploy.yml
+                  parameters:
+                    environment: 'dev'
+                    serviceConnection: 'sc-demandportal-dev-workload-identity'
+                    acrName: 'acrdemandportaldev'
+                    clusterName: 'aks-demandportal-dev'
+                    resourceGroup: 'rg-demandportal-dev'
+
+  # ---------------- SIT deploy ----------------
+  - stage: DeploySit
+    displayName: 'Deploy to SIT'
+    dependsOn: DeployDev
+    condition: succeeded()
+    jobs:
+      - deployment: Helm
+        environment: 'demandportal-sit'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/helm-deploy.yml
+                  parameters:
+                    environment: 'sit'
+                    serviceConnection: 'sc-demandportal-sit-workload-identity'
+                    acrName: 'acrdemandportalsit'
+                    clusterName: 'aks-demandportal-sit'
+                    resourceGroup: 'rg-demandportal-sit'
+
+  # ---------------- PROD deploy (manual approval via Environment check) ----------------
+  - stage: DeployProd
+    displayName: 'Deploy to Prod'
+    dependsOn: DeploySit
+    condition: succeeded()
+    jobs:
+      - deployment: Helm
+        # 'demandportal-prod' must have a manual approval check configured in
+        # Project Settings -> Environments so this pauses for sign-off.
+        environment: 'demandportal-prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/helm-deploy.yml
+                  parameters:
+                    environment: 'prod'
+                    serviceConnection: 'sc-demandportal-prod-workload-identity'
+                    acrName: 'acrdemandportalprod'
+                    clusterName: 'aks-demandportal-prod'
+                    resourceGroup: 'rg-demandportal-prod'

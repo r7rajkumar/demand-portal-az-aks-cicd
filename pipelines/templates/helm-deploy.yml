@@ -1,0 +1,146 @@
+parameters:
+  - name: environment
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: acrName
+    type: string
+  - name: clusterName
+    type: string
+  - name: resourceGroup
+    type: string
+
+steps:
+  - checkout: self
+    displayName: 'Checkout repository (Helm chart)'
+
+  # "Build once, promote everywhere" — the image built and scanned in CI stays
+  # byte-identical across dev/sit/prod. For dev this is a no-op (already there);
+  # for sit/prod we import the exact same digest from the dev ACR instead of
+  # rebuilding, so what passed the Trivy scan is exactly what ships to prod.
+  - ${{ if ne(parameters.environment, 'dev') }}:
+    - task: AzureCLI@2
+      displayName: 'Promote images: import from dev ACR (no rebuild)'
+      inputs:
+        azureSubscription: '${{ parameters.serviceConnection }}'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+          az acr import \
+            --name ${{ parameters.acrName }} \
+            --source acrdemandportaldev.azurecr.io/demandportal-api:$(Build.SourceVersion) \
+            --image demandportal-api:$(Build.SourceVersion) \
+            --force
+          az acr import \
+            --name ${{ parameters.acrName }} \
+            --source acrdemandportaldev.azurecr.io/demandportal-web:$(Build.SourceVersion) \
+            --image demandportal-web:$(Build.SourceVersion) \
+            --force
+
+  - bash: |
+      set -e
+      KUBELOGIN_VERSION="v0.1.7"
+      echo "Installing kubelogin ${KUBELOGIN_VERSION}"
+      curl -fsSL "https://github.com/Azure/kubelogin/releases/download/${KUBELOGIN_VERSION}/kubelogin-linux-amd64.zip" \
+        -o /tmp/kubelogin.zip
+      unzip -qo /tmp/kubelogin.zip -d /tmp
+      sudo mv /tmp/bin/linux_amd64/kubelogin /usr/local/bin/kubelogin
+      kubelogin --version
+    displayName: 'Install kubelogin (AAD-enabled AKS)'
+
+  - task: AzureCLI@2
+    displayName: 'Get AKS credentials via Workload Identity'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -e
+        az aks get-credentials \
+          --resource-group ${{ parameters.resourceGroup }} \
+          --name ${{ parameters.clusterName }} \
+          --overwrite-existing
+        kubelogin convert-kubeconfig -l azurecli
+
+  - bash: |
+      set -e
+      HELM_VERSION="3.14.4"
+      echo "Installing Helm ${HELM_VERSION}"
+      curl -fsSL "https://get.helm.sh/helm-v${HELM_VERSION}-linux-amd64.tar.gz" -o /tmp/helm.tar.gz
+      tar -xzf /tmp/helm.tar.gz -C /tmp
+      sudo mv /tmp/linux-amd64/helm /usr/local/bin/helm
+      helm version
+    displayName: 'Install Helm'
+
+  - task: AzureCLI@2
+    displayName: 'Atomic Helm upgrade (${{ parameters.environment }})'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -e
+        CHART_PATH="$(Build.SourcesDirectory)/$(helmChartPath)"
+        if [[ ! -f "${CHART_PATH}/Chart.yaml" ]]; then
+          echo "Helm chart not found at ${CHART_PATH}"
+          exit 1
+        fi
+
+        kubectl create namespace $(k8sNamespace) --dry-run=client -o yaml | kubectl apply -f -
+
+        HELM=/usr/local/bin/helm
+        RELEASE="$(helmRelease)"
+        NS="$(k8sNamespace)"
+
+        # Clear stuck state left by a failed --atomic upgrade (blocks next upgrade).
+        if $HELM status "$RELEASE" -n "$NS" &>/dev/null; then
+          STATUS="$($HELM status "$RELEASE" -n "$NS" | awk '/^STATUS:/ {print $2}')"
+          case "$STATUS" in
+            pending-upgrade|pending-install|pending-rollback)
+              echo "Release ${RELEASE} stuck in ${STATUS}; recovering before upgrade..."
+              LAST_OK="$($HELM history "$RELEASE" -n "$NS" | awk -F'\t' '$3 == "deployed" { rev=$1 } END { print rev }')"
+              if [[ -n "$LAST_OK" ]]; then
+                $HELM rollback "$RELEASE" "$LAST_OK" -n "$NS" --wait --timeout 5m
+              else
+                echo "No deployed revision found; removing failed release..."
+                $HELM uninstall "$RELEASE" -n "$NS" --wait --timeout 5m || true
+              fi
+              ;;
+          esac
+        fi
+
+        TENANT_ID=$(az account show --query tenantId -o tsv)
+        KV_NAME="kv-demandportal-${{ parameters.environment }}"
+        WI_CLIENT_ID=$(az identity show \
+          --resource-group ${{ parameters.resourceGroup }} \
+          --name "mi-demandportal-workload-${{ parameters.environment }}" \
+          --query clientId -o tsv)
+
+        $HELM upgrade --install "$RELEASE" "${CHART_PATH}" \
+          --namespace $(k8sNamespace) \
+          -f "${CHART_PATH}/values-${{ parameters.environment }}.yaml" \
+          --set image.tag=$(Build.SourceVersion) \
+          --set frontendImage.tag=$(Build.SourceVersion) \
+          --set serviceAccount.workloadIdentityClientId="$WI_CLIENT_ID" \
+          --set azure.keyVaultName="$KV_NAME" \
+          --set azure.tenantId="$TENANT_ID" \
+          --atomic \
+          --timeout 10m \
+          --history-max 10
+
+  - task: AzureCLI@2
+    displayName: 'Post-deploy smoke test'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -e
+        kubectl rollout status deployment/demandportal-${{ parameters.environment }}-backend \
+          -n $(k8sNamespace) --timeout=120s
+
+        kubectl run smoke-test-$(Build.BuildId) --rm -i --restart=Never \
+          --labels="role=smoke-test" \
+          --image=curlimages/curl:8.8.0 -n $(k8sNamespace) -- \
+          curl -sf http://demandportal-${{ parameters.environment }}-backend:80/health/ready

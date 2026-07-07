@@ -1,0 +1,25 @@
+environment: sit
+
+image:
+  repository: acrdemandportalsit.azurecr.io/demandportal-api
+
+frontendImage:
+  repository: acrdemandportalsit.azurecr.io/demandportal-web
+
+azure:
+  keyVaultName: kv-demandportal-sit
+
+replicaCount: 2
+
+ingress:
+  host: demandportal.sit.example.com
+  tls:
+    enabled: true
+
+autoscaling:
+  minReplicas: 2
+  maxReplicas: 4
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1

@@ -1,0 +1,13 @@
+environment                     = "dev"
+location                        = "australiaeast"
+kubernetes_version               = "1.35"
+node_vm_size                     = "Standard_D2as_v4"
+min_node_count                   = 1
+max_node_count                   = 2
+postgres_sku                     = "B_Standard_B1ms"
+
+# Replace with your actual Azure DevOps org GUID and service connection name
+azdo_oidc_issuer_url             = "https://vstoken.dev.azure.com/00000000-0000-0000-0000-000000000000"
+azdo_service_connection_subject  = "sc://your-org/DemandPortal/sc-demandportal-dev-workload-identity"
+# Bootstrap MI principal ID — while ADO service connection uses mi-demandportal-pipeline-bootstrap-dev
+bootstrap_pipeline_principal_id  = "ce300822-8664-4000-9888-5ceb52e713ce"

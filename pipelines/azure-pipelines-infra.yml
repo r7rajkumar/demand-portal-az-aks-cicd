@@ -1,0 +1,110 @@
+# Infrastructure pipeline — Terraform plan/apply per environment.
+# Promotion order: dev (auto) -> sit (auto after dev succeeds) -> prod (manual approval gate).
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  terraformVersion: '1.9.8'
+
+stages:
+  # ---------------- DEV ----------------
+  - stage: PlanDev
+    displayName: 'Terraform Plan - Dev'
+    jobs:
+      - job: Plan
+        steps:
+          - template: templates/terraform-steps.yml
+            parameters:
+              environment: 'dev'
+              serviceConnection: 'sc-demandportal-dev-workload-identity'
+              command: 'plan'
+
+  - stage: ApplyDev
+    displayName: 'Terraform Apply - Dev'
+    dependsOn: PlanDev
+    condition: succeeded()
+    jobs:
+      - deployment: Apply
+        environment: 'demandportal-dev'   # Azure DevOps Environment — no approval required for dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/terraform-steps.yml
+                  parameters:
+                    environment: 'dev'
+                    serviceConnection: 'sc-demandportal-dev-workload-identity'
+                    command: 'apply'
+
+  # ---------------- SIT ----------------
+  - stage: PlanSit
+    displayName: 'Terraform Plan - SIT'
+    dependsOn: ApplyDev
+    condition: succeeded()
+    jobs:
+      - job: Plan
+        steps:
+          - template: templates/terraform-steps.yml
+            parameters:
+              environment: 'sit'
+              serviceConnection: 'sc-demandportal-sit-workload-identity'
+              command: 'plan'
+
+  - stage: ApplySit
+    displayName: 'Terraform Apply - SIT'
+    dependsOn: PlanSit
+    condition: succeeded()
+    jobs:
+      - deployment: Apply
+        environment: 'demandportal-sit'   # Configure a check/approval here if desired
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/terraform-steps.yml
+                  parameters:
+                    environment: 'sit'
+                    serviceConnection: 'sc-demandportal-sit-workload-identity'
+                    command: 'apply'
+
+  # ---------------- PROD ----------------
+  - stage: PlanProd
+    displayName: 'Terraform Plan - Prod'
+    dependsOn: ApplySit
+    condition: succeeded()
+    jobs:
+      - job: Plan
+        steps:
+          - template: templates/terraform-steps.yml
+            parameters:
+              environment: 'prod'
+              serviceConnection: 'sc-demandportal-prod-workload-identity'
+              command: 'plan'
+
+  - stage: ApplyProd
+    displayName: 'Terraform Apply - Prod'
+    dependsOn: PlanProd
+    condition: succeeded()
+    jobs:
+      - deployment: Apply
+        # 'demandportal-prod' Azure DevOps Environment must have a manual approval
+        # check configured (Project Settings -> Environments -> prod -> Approvals)
+        # so this stage pauses for sign-off before touching production infra.
+        environment: 'demandportal-prod'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - template: templates/terraform-steps.yml
+                  parameters:
+                    environment: 'prod'
+                    serviceConnection: 'sc-demandportal-prod-workload-identity'
+                    command: 'apply'

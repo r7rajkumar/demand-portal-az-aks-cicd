@@ -1,0 +1,20 @@
+# Copy to terraform.tfvars (gitignored) and fill in your values.
+# Run bootstrap once per Azure subscription that hosts an environment.
+
+environment = "dev"
+location    = "australiaeast"
+
+# Must match environments/<env>/backend.tf unless you intentionally diverge.
+resource_group_name  = "rg-demandportal-tfstate"
+storage_account_name = "sademandportaltfstate"
+container_name       = "tfstate"
+# state_blob_key defaults to "<environment>.terraform.tfstate"
+
+# Bootstrap pipeline identity — lets Azure DevOps run the first infra apply
+# without manually creating managed identities in the Portal.
+create_pipeline_bootstrap_identity = true
+grant_subscription_contributor     = true
+
+# Replace with your Azure DevOps organization GUID and service connection subject.
+azdo_oidc_issuer_url            = "https://vstoken.dev.azure.com/00000000-0000-0000-0000-000000000000"
+azdo_service_connection_subject = "sc://your-org/DemandPortal/sc-demandportal-dev-workload-identity"

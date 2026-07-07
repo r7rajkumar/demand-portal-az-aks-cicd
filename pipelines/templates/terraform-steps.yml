@@ -1,0 +1,71 @@
+parameters:
+  - name: environment
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: command
+    type: string   # 'plan' or 'apply'
+
+steps:
+  # Install Terraform from HashiCorp releases — no Marketplace extension required
+  # (TerraformInstaller@1 needs the "Terraform" extension installed in the org).
+  - bash: |
+      set -e
+      TF_VERSION="$(terraformVersion)"
+      echo "Installing Terraform ${TF_VERSION}"
+      curl -fsSL "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip" -o /tmp/terraform.zip
+      sudo unzip -qo /tmp/terraform.zip -d /usr/local/bin
+      terraform version
+    displayName: 'Install Terraform'
+
+  - task: AzureCLI@2
+    displayName: 'Terraform Init (${{ parameters.environment }})'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: 'terraform/environments/${{ parameters.environment }}'
+      inlineScript: |
+        set -e
+        terraform init -input=false
+
+  - task: AzureCLI@2
+    displayName: 'Terraform Validate'
+    inputs:
+      azureSubscription: '${{ parameters.serviceConnection }}'
+      scriptType: bash
+      scriptLocation: inlineScript
+      workingDirectory: 'terraform/environments/${{ parameters.environment }}'
+      inlineScript: |
+        set -e
+        terraform fmt -check -recursive ../../
+        terraform validate
+
+  - ${{ if eq(parameters.command, 'plan') }}:
+    - task: AzureCLI@2
+      displayName: 'Terraform Plan'
+      inputs:
+        azureSubscription: '${{ parameters.serviceConnection }}'
+        scriptType: bash
+        scriptLocation: inlineScript
+        workingDirectory: 'terraform/environments/${{ parameters.environment }}'
+        inlineScript: |
+          set -e
+          terraform plan -input=false -out=tfplan -var-file="terraform.tfvars"
+    - publish: 'terraform/environments/${{ parameters.environment }}/tfplan'
+      artifact: 'tfplan-${{ parameters.environment }}'
+
+  - ${{ if eq(parameters.command, 'apply') }}:
+    - download: current
+      artifact: 'tfplan-${{ parameters.environment }}'
+    - task: AzureCLI@2
+      displayName: 'Terraform Apply'
+      inputs:
+        azureSubscription: '${{ parameters.serviceConnection }}'
+        scriptType: bash
+        scriptLocation: inlineScript
+        workingDirectory: 'terraform/environments/${{ parameters.environment }}'
+        inlineScript: |
+          set -e
+          cp "$(Pipeline.Workspace)/tfplan-${{ parameters.environment }}/tfplan" ./tfplan
+          terraform apply -input=false -auto-approve tfplan

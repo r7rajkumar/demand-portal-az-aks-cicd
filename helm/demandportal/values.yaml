@@ -1,0 +1,75 @@
+environment: dev
+
+replicaCount: 1
+
+image:
+  repository: acrdemandportaldev.azurecr.io/demandportal-api
+  tag: latest
+  pullPolicy: IfNotPresent
+
+frontendImage:
+  repository: acrdemandportaldev.azurecr.io/demandportal-web
+  tag: latest
+  pullPolicy: IfNotPresent
+
+serviceAccount:
+  create: true
+  name: demandportal-sa
+  workloadIdentityClientId: ""   # injected via --set from pipeline / env values file
+
+azure:
+  keyVaultName: ""                # injected via --set from pipeline / env values file
+  tenantId: ""                    # injected via --set from pipeline / env values file
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8000
+
+frontendService:
+  type: ClusterIP
+  port: 80
+  targetPort: 3000
+
+ingress:
+  enabled: true
+  className: webapprouting.kubernetes.azure.com
+  host: demandportal.dev.example.com
+  tls:
+    enabled: false
+
+resources:
+  backend:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  frontend:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+autoscaling:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 3
+  targetCPUUtilizationPercentage: 70
+
+networkPolicy:
+  enabled: true
+
+podDisruptionBudget:
+  enabled: false
+  minAvailable: 1
+
+secrets:
+  keyVaultSecrets:
+    - objectName: postgres-connection-string
+      secretKey: postgres-connection-string
+    - objectName: jwt-signing-key
+      secretKey: jwt-signing-key

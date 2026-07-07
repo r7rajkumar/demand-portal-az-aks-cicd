@@ -1,0 +1,45 @@
+environment: prod
+
+image:
+  repository: acrdemandportalprod.azurecr.io/demandportal-api
+
+frontendImage:
+  repository: acrdemandportalprod.azurecr.io/demandportal-web
+
+azure:
+  keyVaultName: kv-demandportal-prod
+
+replicaCount: 3
+
+resources:
+  backend:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  frontend:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+ingress:
+  host: demandportal.example.com
+  tls:
+    enabled: true
+
+autoscaling:
+  minReplicas: 3
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 60
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+networkPolicy:
+  enabled: true

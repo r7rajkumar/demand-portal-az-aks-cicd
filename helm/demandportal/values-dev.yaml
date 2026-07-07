@@ -1,0 +1,25 @@
+environment: dev
+
+image:
+  repository: acrdemandportaldev.azurecr.io/demandportal-api
+
+frontendImage:
+  repository: acrdemandportaldev.azurecr.io/demandportal-web
+
+azure:
+  keyVaultName: kv-demandportal-dev
+  # tenantId and serviceAccount.workloadIdentityClientId set by pipeline via --set
+
+replicaCount: 1
+
+ingress:
+  host: demandportal.dev.example.com
+  tls:
+    enabled: false
+
+autoscaling:
+  minReplicas: 1
+  maxReplicas: 2
+
+podDisruptionBudget:
+  enabled: false
